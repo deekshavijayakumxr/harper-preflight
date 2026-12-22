@@ -7,6 +7,7 @@ template for real-world evidence studies that evaluate treatment effects.
 HARPER is a document template. It does not define a machine-readable format: the
 JSON schema used here is this repository's own encoding of a few design choices.
 Passing does not certify HARPER compliance or a valid study.
+
 > The fixtures are synthetic. Drug, thresholds and contraindications illustrate the rules and are not clinical guidance.
 
 ## Quickstart
@@ -15,6 +16,8 @@ Passing does not certify HARPER compliance or a valid study.
 python protocol_preflight.py fixtures/spec_valid.json --cohort fixtures/sample_cohort.csv
 pip install pytest && pytest -q
 ```
+
+To verify cloned rows, pass `--cohort fixtures/sample_cohort_cloned.csv`.
 
 ## Example output
 
@@ -37,6 +40,7 @@ HARPER pre-flight: septic_shock_hc_001
 [ERROR] PREFLIGHT-003 inclusion_criteria.egfr_stage: Structural positivity violation: inclusion criteria admit patients with egfr_stage == 'stage_5', who are contraindicated for hydrocortisone, so P(A=1|X)=0. Fix: exclude them in inclusion_criteria.
 FAIL: 2 error(s), 0 warning(s)
 ```
+
 ## Why pre-flight
 
 Some design errors are visible in the protocol itself, yet R or Python code will
@@ -59,6 +63,13 @@ excluded and take no part in cohort checks.
 - with `--cohort`, eligible patients with
   `index_date < exposure_date <= index_date + grace_period_days` are listed.
 
+With `clone_censor_weight` true, a cohort that has an `arm` column is also
+verified. It is an error if an eligible patient lacks exactly one `treatment` and
+one `control` row, if a clone is censored before `index_date`, if a control clone
+is not censored by the time it starts exposure within the grace period, or if a
+treatment clone is censored before its exposure, or (for non-initiators) not
+censored by the end of the grace period.
+
 **PREFLIGHT-002, post-index leakage (ERROR).**
 - a `baseline_confounder` covariate with `window_end_day > 0` and
   `follow_up.start_day <= window_end_day`;
@@ -78,20 +89,23 @@ excluded and take no part in cohort checks.
 - Operators are `==`, `!=`, `in`, `not_in`, `<`, `<=`, `>`, `>=` and `between`
   (`[low, high]`, inclusive). Numeric fields are treated as continuous, and units
   are not checked.
-- Cohort input is a flat CSV. OMOP CDM tables are not read directly.
+- Cohort input is CSV. OMOP CDM tables are not read directly.
 - Structural positivity is not raised if no inclusion criterion names the field.
   The schema has no mandatory-treatment rule, so P(A=0|X)=0 is not detected.
 - Inclusion criteria are not applied to cohort rows.
 - A post-index confounder window is not flagged if `follow_up.start_day` is later
   than the window's end. Review such designs by hand.
-- `clone_censor_weight: true` is taken on trust; the analysis code is not checked.
+- Cloning is verified only for cohorts with an `arm` column. With a flat cohort or
+  none, `clone_censor_weight: true` is taken on trust. Weights are never checked.
 
 ## Input and exit codes
 
 Cohort columns: `patient_id, dx_date, rx2_date, exposure_date, treated` (0 or 1),
 plus every field in `positivity_strata`. Dates are `YYYY-MM-DD`.
 
+A cloned cohort adds `arm` (`treatment` or `control`) and `censor_date` (blank if
+never censored), with one row per patient and arm. `treated` stays the observed
+value and matches across both rows. See `fixtures/sample_cohort_cloned.csv`.
+
 Exit 0: no errors (warnings allowed). Exit 1: at least one ERROR. Exit 2: the
 input could not be read or is invalid (unknown or missing keys, bad dates).
-
-

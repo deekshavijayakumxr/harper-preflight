@@ -21,6 +21,7 @@ COHORT_COLUMNS: tuple[str, ...] = (
     "exposure_date",
     "treated",
 )
+ARMS: tuple[str, ...] = ("control", "treatment")
 
 
 class InputError(ValueError):
@@ -88,12 +89,14 @@ class CohortRow:
     exposure_date: date | None
     treated: bool
     attributes: dict[str, str]
+    clones: tuple[tuple[str, date | None], ...] = ()  # (arm, censor_date)
 
 
 @dataclass(frozen=True)
 class Cohort:
     rows: tuple[CohortRow, ...]
     excluded_ids: tuple[str, ...]
+    is_cloned: bool = False
 
 
 @dataclass(frozen=True)
@@ -367,47 +370,72 @@ def derive_index_date(
 
 
 def load_cohort(path: Path, spec: Spec) -> Cohort:
-    rows: list[CohortRow] = []
-    excluded: list[str] = []
-    seen: set[str] = set()
+    """Read a flat cohort, or a cloned one if it has an `arm` column.
+
+    A cloned cohort has one row per patient and arm. It is collapsed to one
+    CohortRow per patient, so clones never count twice in positivity strata.
+    """
+    records: dict[str, list[dict[str, str]]] = {}
     with path.open(newline="", encoding="utf-8-sig") as handle:
         reader = csv.DictReader(handle)
+        fields = set(reader.fieldnames or [])
+        is_cloned = "arm" in fields
         required = set(COHORT_COLUMNS) | set(spec.positivity_strata)
-        missing = sorted(required - set(reader.fieldnames or []))
+        if is_cloned:
+            required.add("censor_date")
+        missing = sorted(required - fields)
         if missing:
             raise InputError(f"cohort is missing columns: {missing}")
         for raw in reader:
             where = f"cohort line {reader.line_num}"
             if None in raw or any(value is None for value in raw.values()):
                 raise InputError(f"{where}: wrong number of columns")
-            patient_id = raw["patient_id"].strip()
-            if not patient_id or patient_id in seen:
+            record = {key: value.strip() for key, value in raw.items()}
+            patient_id = record["patient_id"]
+            if not patient_id or (patient_id in records and not is_cloned):
                 raise InputError(f"{where}: patient_id is empty or duplicated")
-            seen.add(patient_id)
-            index_date = derive_index_date(
-                _parse_date(raw["dx_date"], where),
-                _parse_date(raw["rx2_date"], where),
-                spec.design.compound_index_window_days,
+            if is_cloned and record["arm"] not in ARMS:
+                raise InputError(f"{where}: arm must be one of {list(ARMS)}")
+            records.setdefault(patient_id, []).append(record)
+
+    rows: list[CohortRow] = []
+    excluded: list[str] = []
+    shared = sorted(required - {"arm", "censor_date"})
+    for patient_id, group in records.items():
+        where = f"patient {patient_id}"
+        first = group[0]
+        differing = [n for n in shared if any(r[n] != first[n] for r in group)]
+        if differing:
+            raise InputError(f"{where}: clone rows disagree on {differing}")
+        index_date = derive_index_date(
+            _parse_date(first["dx_date"], where),
+            _parse_date(first["rx2_date"], where),
+            spec.design.compound_index_window_days,
+        )
+        if index_date is None:
+            excluded.append(patient_id)
+            continue
+        if first["treated"] not in ("0", "1"):
+            raise InputError(f"{where}: treated must be 0 or 1")
+        attributes = {name: first[name] for name in spec.positivity_strata}
+        if not all(attributes.values()):
+            raise InputError(f"{where}: blank positivity stratum value")
+        clones = tuple(
+            (r["arm"], _parse_date(r["censor_date"], where))
+            for r in group
+            if is_cloned
+        )
+        rows.append(
+            CohortRow(
+                patient_id=patient_id,
+                index_date=index_date,
+                exposure_date=_parse_date(first["exposure_date"], where),
+                treated=first["treated"] == "1",
+                attributes=attributes,
+                clones=clones,
             )
-            if index_date is None:
-                excluded.append(patient_id)
-                continue
-            treated = raw["treated"].strip()
-            if treated not in ("0", "1"):
-                raise InputError(f"{where}: treated must be 0 or 1")
-            attributes = {name: raw[name].strip() for name in spec.positivity_strata}
-            if not all(attributes.values()):
-                raise InputError(f"{where}: blank positivity stratum value")
-            rows.append(
-                CohortRow(
-                    patient_id=patient_id,
-                    index_date=index_date,
-                    exposure_date=_parse_date(raw["exposure_date"], where),
-                    treated=treated == "1",
-                    attributes=attributes,
-                )
-            )
-    return Cohort(tuple(rows), tuple(sorted(excluded)))
+        )
+    return Cohort(tuple(rows), tuple(sorted(excluded)), is_cloned)
 
 
 # --- Rules -----------------------------------------------------------------
@@ -452,6 +480,68 @@ def check_immortal_time(spec: Spec, cohort: Cohort | None) -> list[Finding]:
                 )
             )
     return findings
+
+
+def check_clones(spec: Spec, cohort: Cohort | None) -> list[Finding]:
+    """PREFLIGHT-001: verify that claimed cloning is present in a cloned cohort."""
+    if not spec.design.clone_censor_weight or cohort is None or not cohort.is_cloned:
+        return []
+    grace = timedelta(days=spec.exposure.grace_period_days)
+    unpaired: set[str] = set()
+    early: set[str] = set()
+    treatment: set[str] = set()
+    control: set[str] = set()
+    for row in cohort.rows:
+        if tuple(sorted(arm for arm, _ in row.clones)) != ARMS:
+            unpaired.add(row.patient_id)
+        deadline = row.index_date + grace
+        exposure = row.exposure_date
+        initiated = exposure is not None and exposure <= deadline
+        for arm, censored in row.clones:
+            if censored is not None and censored < row.index_date:
+                early.add(row.patient_id)
+            elif arm == "treatment":
+                if exposure is not None and initiated:
+                    if censored is not None and censored < exposure:
+                        treatment.add(row.patient_id)
+                elif censored is None or censored > deadline:
+                    treatment.add(row.patient_id)
+            elif exposure is not None and initiated:
+                if censored is None or censored > max(exposure, row.index_date):
+                    control.add(row.patient_id)
+
+    problems = (
+        (
+            "cohort.arm",
+            unpaired,
+            "Cloning claimed but patients lack exactly one row per arm. "
+            "Fix: give every eligible patient one treatment and one control row.",
+        ),
+        (
+            "cohort.censor_date.before_index",
+            early,
+            "A clone is censored before index_date. "
+            "Fix: censor on or after day 0.",
+        ),
+        (
+            "cohort.censor_date.control_arm",
+            control,
+            "A control clone stays uncensored after starting exposure in the grace "
+            "period. Fix: censor it on or before exposure_date.",
+        ),
+        (
+            "cohort.censor_date.treatment_arm",
+            treatment,
+            "A treatment clone is censored wrongly: censor non-initiators by the "
+            "end of the grace period, and never censor initiators before "
+            "exposure. Fix: recompute censor_date.",
+        ),
+    )
+    return [
+        Finding("PREFLIGHT-001", "ERROR", field, message, tuple(sorted(ids)))
+        for field, ids, message in problems
+        if ids
+    ]
 
 
 def check_leakage(spec: Spec) -> list[Finding]:
@@ -585,6 +675,7 @@ def check_empty_strata(spec: Spec, cohort: Cohort | None) -> list[Finding]:
 def run_preflight(spec: Spec, cohort: Cohort | None = None) -> PreflightReport:
     findings = [
         *check_immortal_time(spec, cohort),
+        *check_clones(spec, cohort),
         *check_leakage(spec),
         *check_structural_positivity(spec),
         *check_empty_strata(spec, cohort),

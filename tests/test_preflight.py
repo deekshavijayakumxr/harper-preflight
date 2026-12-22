@@ -176,6 +176,87 @@ def test_bad_numeric_operand_is_rejected(op: str, value: Any) -> None:
         pp.parse_spec(data)
 
 
+CLONED = FIXTURES / "sample_cohort_cloned.csv"
+
+
+def run_cloned(tmp_path: Path, old: str = "", new: str = "") -> pp.PreflightReport:
+    text = CLONED.read_text(encoding="utf-8")
+    assert old in text
+    path = tmp_path / "cloned.csv"
+    path.write_text(text.replace(old, new, 1) if old else text, encoding="utf-8")
+    spec = pp.parse_spec(raw_spec())
+    return pp.run_preflight(spec, pp.load_cohort(path, spec))
+
+
+def test_correct_clones_pass_and_do_not_hide_empty_strata(tmp_path: Path) -> None:
+    report = run_cloned(tmp_path)
+    assert report.eligible_count == 24
+    assert [(f.rule_id, f.severity) for f in report.findings] == [
+        ("PREFLIGHT-003", "WARN")
+    ]
+
+
+P002_TREATMENT = (
+    "P002,2024-01-05,2024-01-15,2024-01-18,1,stage_2,under_65,treatment,\n"
+)
+P002_CONTROL = (
+    "P002,2024-01-05,2024-01-15,2024-01-18,1,stage_2,under_65,control,2024-01-18"
+)
+P003_TREATMENT = (
+    "P003,2024-01-08,2024-02-07,,0,stage_2,under_65,treatment,2024-02-14"
+)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "field", "patient"),
+    [
+        (P002_TREATMENT, "", "cohort.arm", "P002"),
+        (P002_TREATMENT, P002_TREATMENT * 2, "cohort.arm", "P002"),
+        (
+            P002_CONTROL,
+            P002_CONTROL[:-10],
+            "cohort.censor_date.control_arm",
+            "P002",
+        ),
+        (
+            P002_TREATMENT,
+            P002_TREATMENT.replace("treatment,", "treatment,2024-01-16"),
+            "cohort.censor_date.treatment_arm",
+            "P002",
+        ),
+        (
+            P003_TREATMENT,
+            P003_TREATMENT[:-10],
+            "cohort.censor_date.treatment_arm",
+            "P003",
+        ),
+        (
+            P003_TREATMENT,
+            P003_TREATMENT[:-10] + "2024-02-01",
+            "cohort.censor_date.before_index",
+            "P003",
+        ),
+    ],
+)
+def test_broken_clones_are_errors(
+    tmp_path: Path, old: str, new: str, field: str, patient: str
+) -> None:
+    report = run_cloned(tmp_path, old, new)
+    errors = [f for f in report.findings if f.severity == "ERROR"]
+    assert [(f.rule_id, f.field, f.affected_ids) for f in errors] == [
+        ("PREFLIGHT-001", field, (patient,))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [(",treatment,", ",placebo,"), ("under_65,control", "65_plus,control")],
+)
+def test_bad_cloned_input_is_rejected(tmp_path: Path, old: str, new: str) -> None:
+    with pytest.raises(pp.InputError):
+        run_cloned(tmp_path, old, new)
+
+
 def test_finite_sample_zero_is_warning_only() -> None:
     report = run(raw_spec(), with_cohort=True)
     assert len(report.findings) == 1
