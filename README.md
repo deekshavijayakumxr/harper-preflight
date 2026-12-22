@@ -7,7 +7,7 @@ template for real-world evidence studies that evaluate treatment effects.
 HARPER is a document template. It does not define a machine-readable format: the
 JSON schema used here is this repository's own encoding of a few design choices.
 Passing does not certify HARPER compliance or a valid study.
-
+> The fixtures are synthetic. Drug, thresholds and contraindications illustrate the rules and are not clinical guidance.
 ## Why pre-flight
 
 Some design errors are visible in the protocol itself, yet R or Python code will
