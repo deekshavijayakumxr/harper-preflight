@@ -11,9 +11,9 @@ from typing import Any, Literal
 
 Severity = Literal["ERROR", "WARN"]
 Scalar = str | int | float | bool
-ValueSet = tuple[bool, frozenset[Scalar]]  # (is_complement, members)
 
-OPERATORS: tuple[str, ...] = ("==", "!=", "in", "not_in")
+NUMERIC_OPERATORS: tuple[str, ...] = ("<", "<=", ">", ">=", "between")
+OPERATORS: tuple[str, ...] = ("==", "!=", "in", "not_in", *NUMERIC_OPERATORS)
 COHORT_COLUMNS: tuple[str, ...] = (
     "patient_id",
     "dx_date",
@@ -204,6 +204,17 @@ def _scalar(value: Any, path: str) -> Scalar:
     return value
 
 
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _number(value: Any, path: str) -> float:
+    if not _is_number(value) or not -float("inf") < value < float("inf"):
+        raise InputError(f"{path} must be a finite number")
+    number: float = value
+    return number
+
+
 def _criteria(value: Any, path: str) -> tuple[Criterion, ...]:
     criteria: list[Criterion] = []
     for i, item in enumerate(_list(value, path)):
@@ -218,6 +229,16 @@ def _criteria(value: Any, path: str) -> tuple[Criterion, ...]:
                 _scalar(v, f"{where}.value")
                 for v in _list(raw["value"], f"{where}.value")
             )
+        elif op == "between":
+            bounds = tuple(
+                _number(v, f"{where}.value")
+                for v in _list(raw["value"], f"{where}.value")
+            )
+            if len(bounds) != 2 or bounds[0] > bounds[1]:
+                raise InputError(f"{where}.value must be [low, high]")
+            operand = bounds
+        elif op in NUMERIC_OPERATORS:
+            operand = _number(raw["value"], f"{where}.value")
         else:
             operand = _scalar(raw["value"], f"{where}.value")
         criteria.append(Criterion(_str(raw["field"], f"{where}.field"), op, operand))
@@ -405,7 +426,8 @@ def check_immortal_time(spec: Spec, cohort: Cohort | None) -> list[Finding]:
                 "ERROR",
                 "follow_up.start_anchor",
                 f"Immortal time bias: follow-up starts at index_date with a "
-                f"{grace}-day grace period and no clone-censor-weighting.",
+                f"{grace}-day grace period and no clone-censor-weighting. "
+                f"Fix: use clone-censor-weighting or redefine time zero.",
             )
         )
     if cohort is not None:
@@ -424,7 +446,8 @@ def check_immortal_time(spec: Spec, cohort: Cohort | None) -> list[Finding]:
                     "ERROR",
                     "cohort.exposure_date",
                     f"Immortal time bias: {len(affected)} eligible patient(s) start "
-                    f"exposure 1 to {grace} days after index_date without cloning.",
+                    f"exposure 1 to {grace} days after index_date without cloning. "
+                    f"Fix: clone these patients into both strategies.",
                     tuple(affected),
                 )
             )
@@ -446,7 +469,8 @@ def check_leakage(spec: Spec) -> list[Finding]:
                     "ERROR",
                     f"covariates.{covariate.name}.window_end_day",
                     f"Post-index leakage: baseline confounder window ends on day "
-                    f"{covariate.window_end_day}, after index_date (day 0).",
+                    f"{covariate.window_end_day}, after index_date (day 0). "
+                    f"Fix: end the window on or before day 0.",
                 )
             )
     if spec.washout.days < spec.exposure.min_washout_days:
@@ -456,27 +480,51 @@ def check_leakage(spec: Spec) -> list[Finding]:
                 "ERROR",
                 "washout.days",
                 f"Insufficient washout: {spec.washout.days} days is below "
-                f"exposure.min_washout_days = {spec.exposure.min_washout_days}.",
+                f"exposure.min_washout_days = {spec.exposure.min_washout_days}. "
+                f"Fix: lengthen washout.days.",
             )
         )
     return findings
 
 
-def _value_set(criterion: Criterion) -> ValueSet:
+def _operands(criterion: Criterion) -> tuple[Scalar, ...]:
     value = criterion.value
-    members = value if isinstance(value, tuple) else (value,)
-    return criterion.op in ("!=", "not_in"), frozenset(members)
+    return value if isinstance(value, tuple) else (value,)
 
 
-def _intersect(left: ValueSet, right: ValueSet) -> ValueSet:
-    """Intersect finite sets and complements of finite sets."""
-    if left[0] and right[0]:
-        return True, left[1] | right[1]
-    if left[0]:
-        return False, right[1] - left[1]
-    if right[0]:
-        return False, left[1] - right[1]
-    return False, left[1] & right[1]
+def _matches(criterion: Criterion, candidate: Scalar) -> bool:
+    operands = _operands(criterion)
+    if criterion.op in ("==", "in"):
+        return candidate in operands
+    if criterion.op in ("!=", "not_in"):
+        return candidate not in operands
+    if not isinstance(candidate, (int, float)) or isinstance(candidate, bool):
+        return False
+    bounds = [v for v in operands if isinstance(v, (int, float))]
+    if criterion.op == "between":
+        return bounds[0] <= candidate <= bounds[1]
+    if criterion.op == "<":
+        return candidate < bounds[0]
+    if criterion.op == "<=":
+        return candidate <= bounds[0]
+    if criterion.op == ">":
+        return candidate > bounds[0]
+    return candidate >= bounds[0]
+
+
+def _satisfiable(criteria: list[Criterion]) -> bool:
+    """True if some value meets every criterion on one field.
+
+    Truth only changes at the listed operands, so it is enough to test each
+    operand, a point between and beyond the numeric ones, and one unlisted value.
+    """
+    candidates: list[Scalar] = [v for c in criteria for v in _operands(c)]
+    numbers = sorted({v for v in candidates if isinstance(v, (int, float))})
+    if numbers:
+        candidates += [numbers[0] - 1, numbers[-1] + 1]
+        candidates += [(low + high) / 2 for low, high in zip(numbers, numbers[1:])]
+    candidates.append("\0unlisted")
+    return any(all(_matches(c, v) for c in criteria) for v in candidates)
 
 
 def check_structural_positivity(spec: Spec) -> list[Finding]:
@@ -488,11 +536,7 @@ def check_structural_positivity(spec: Spec) -> list[Finding]:
         ]
         if not rules:
             continue
-        eligible: ValueSet = (True, frozenset())
-        for rule in rules:
-            eligible = _intersect(eligible, _value_set(rule))
-        overlap = _intersect(eligible, _value_set(contraindication))
-        if overlap[0] or overlap[1]:
+        if _satisfiable([*rules, contraindication]):
             findings.append(
                 Finding(
                     "PREFLIGHT-003",
@@ -501,7 +545,8 @@ def check_structural_positivity(spec: Spec) -> list[Finding]:
                     f"Structural positivity violation: inclusion criteria admit "
                     f"patients with {contraindication.field} "
                     f"{contraindication.op} {contraindication.value!r}, who are "
-                    f"contraindicated for {spec.exposure.name}, so P(A=1|X)=0.",
+                    f"contraindicated for {spec.exposure.name}, so P(A=1|X)=0. "
+                    f"Fix: exclude them in inclusion_criteria.",
                 )
             )
     return findings

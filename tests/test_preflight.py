@@ -138,6 +138,44 @@ def test_structural_positivity_semantics(
     assert run(data).exit_code == int(violates)
 
 
+@pytest.mark.parametrize(
+    ("inclusion", "contraindication", "violates"),
+    [
+        ((">=", 18), ("<", 30), True),
+        ((">=", 30), ("<", 30), False),
+        ((">=", 30), ("<=", 30), True),
+        ((">", 30), ("<=", 30), False),
+        (("between", [15, 29]), ("<", 30), True),
+        (("between", [30, 60]), ("between", [60, 90]), True),
+        (("between", [30, 59]), ("between", [60, 90]), False),
+        (("!=", 45), (">=", 65), True),
+        (("==", 70), (">=", 65), True),
+    ],
+)
+def test_numeric_positivity(
+    inclusion: tuple[str, Any], contraindication: tuple[str, Any], violates: bool
+) -> None:
+    data = raw_spec()
+    data["inclusion_criteria"] = [
+        {"field": "egfr", "op": inclusion[0], "value": inclusion[1]}
+    ]
+    data["exposure"]["contraindicated_subgroups"] = [
+        {"field": "egfr", "op": contraindication[0], "value": contraindication[1]}
+    ]
+    assert run(data).exit_code == int(violates)
+
+
+@pytest.mark.parametrize(
+    ("op", "value"),
+    [(">=", "65"), ("<", float("nan")), ("between", [60, 30]), ("between", [1])],
+)
+def test_bad_numeric_operand_is_rejected(op: str, value: Any) -> None:
+    data = raw_spec()
+    data["inclusion_criteria"] = [{"field": "age", "op": op, "value": value}]
+    with pytest.raises(pp.InputError):
+        pp.parse_spec(data)
+
+
 def test_finite_sample_zero_is_warning_only() -> None:
     report = run(raw_spec(), with_cohort=True)
     assert len(report.findings) == 1

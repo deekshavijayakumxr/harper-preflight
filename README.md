@@ -8,6 +8,35 @@ HARPER is a document template. It does not define a machine-readable format: the
 JSON schema used here is this repository's own encoding of a few design choices.
 Passing does not certify HARPER compliance or a valid study.
 > The fixtures are synthetic. Drug, thresholds and contraindications illustrate the rules and are not clinical guidance.
+
+## Quickstart
+
+```bash
+python protocol_preflight.py fixtures/spec_valid.json --cohort fixtures/sample_cohort.csv
+pip install pytest && pytest -q
+```
+
+## Example output
+
+Exit code 1 in both cases.
+
+```text
+$ python protocol_preflight.py fixtures/spec_immortal_time.json --cohort fixtures/sample_cohort.csv
+HARPER pre-flight: septic_shock_hc_001
+Cohort: 24 eligible, 6 excluded by compound index
+[ERROR] PREFLIGHT-001 cohort.exposure_date: Immortal time bias: 3 eligible patient(s) start exposure 1 to 7 days after index_date without cloning. Fix: clone these patients into both strategies.
+    affected_ids: P002, P009, P015
+[ERROR] PREFLIGHT-001 follow_up.start_anchor: Immortal time bias: follow-up starts at index_date with a 7-day grace period and no clone-censor-weighting. Fix: use clone-censor-weighting or redefine time zero.
+[WARN] PREFLIGHT-003 positivity_strata[egfr_stage=stage_4,age_band=65_plus]: Finite-sample zero (treated=0, control=4) in this sample; not a structural positivity violation.
+    affected_ids: P021, P022, P023, P024
+FAIL: 2 error(s), 1 warning(s)
+
+$ python protocol_preflight.py fixtures/spec_leakage_and_positivity.json
+HARPER pre-flight: septic_shock_hc_001
+[ERROR] PREFLIGHT-002 covariates.baseline_lactate.window_end_day: Post-index leakage: baseline confounder window ends on day 2, after index_date (day 0). Fix: end the window on or before day 0.
+[ERROR] PREFLIGHT-003 inclusion_criteria.egfr_stage: Structural positivity violation: inclusion criteria admit patients with egfr_stage == 'stage_5', who are contraindicated for hydrocortisone, so P(A=1|X)=0. Fix: exclude them in inclusion_criteria.
+FAIL: 2 error(s), 0 warning(s)
+```
 ## Why pre-flight
 
 Some design errors are visible in the protocol itself, yet R or Python code will
@@ -46,7 +75,10 @@ excluded and take no part in cohort checks.
 
 ## Limits
 
-- Operators are `==`, `!=`, `in`, `not_in`. Numeric ranges are not supported.
+- Operators are `==`, `!=`, `in`, `not_in`, `<`, `<=`, `>`, `>=` and `between`
+  (`[low, high]`, inclusive). Numeric fields are treated as continuous, and units
+  are not checked.
+- Cohort input is a flat CSV. OMOP CDM tables are not read directly.
 - Structural positivity is not raised if no inclusion criterion names the field.
   The schema has no mandatory-treatment rule, so P(A=0|X)=0 is not detected.
 - Inclusion criteria are not applied to cohort rows.
@@ -62,9 +94,4 @@ plus every field in `positivity_strata`. Dates are `YYYY-MM-DD`.
 Exit 0: no errors (warnings allowed). Exit 1: at least one ERROR. Exit 2: the
 input could not be read or is invalid (unknown or missing keys, bad dates).
 
-## Quickstart
 
-```bash
-python protocol_preflight.py fixtures/spec_valid.json --cohort fixtures/sample_cohort.csv
-pip install pytest && pytest -q
-```
