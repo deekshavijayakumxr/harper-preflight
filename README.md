@@ -1,5 +1,4 @@
 # harper-preflight
-Live demo: https://aba-bouncer.vercel.app
 
 A deterministic, zero-LLM pre-flight check for study specifications written around
 HARPER (HARmonized Protocol Template to Enhance Reproducibility), a protocol
