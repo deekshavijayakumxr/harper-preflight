@@ -1,0 +1,17 @@
+{
+  "study_id": "septic_shock_hc_001",
+  "design": {"clone_censor_weight": true, "compound_index_window_days": 90},
+  "exposure": {
+    "name": "hydrocortisone",
+    "grace_period_days": 7,
+    "min_washout_days": 30,
+    "contraindicated_subgroups": [{"field": "egfr_stage", "op": "==", "value": "stage_5"}]
+  },
+  "follow_up": {"start_anchor": "index_date", "start_day": 0},
+  "washout": {"days": 30},
+  "inclusion_criteria": [{"field": "egfr_stage", "op": "!=", "value": "stage_5"}],
+  "covariates": [
+    {"name": "baseline_lactate", "role": "baseline_confounder", "window_start_day": -7, "window_end_day": 0}
+  ],
+  "positivity_strata": ["egfr_stage", "age_band"]
+}
